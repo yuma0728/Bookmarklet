@@ -19,6 +19,7 @@ const STORE_KEY = "iidx_playdata";
 const SETTINGS_KEY = "iidx_settings";
 const STORE_VER = 1;
 const FETCH_BATCH_INTERVAL_MS = 600; // 公式サイト負荷軽減のため、1ページごとに待つ時間
+const AUTO_REFRESH_HOURS = 12; // 前回の取得からこの時間以上たっていたら、開いたときに自動で読み込み直す
 
 const PURPOSES = [
   { id: "normal", label: "NORMAL以下", goal: 2, goalLabel: "NORMAL以下" }, // ASSIST CLEAR以上で達成
@@ -490,6 +491,10 @@ button{font-family:inherit}
 .glabel small{font-size:9.5px;font-weight:800;writing-mode:vertical-rl;opacity:.95}
 .glabel.kojin{background-image:repeating-linear-gradient(135deg,rgba(255,255,255,.18) 0 5px,transparent 5px 10px)}
 .cells{flex:1;min-width:0;display:grid;grid-template-columns:1fr 1fr;gap:5px}
+/* 自動更新中の表示 (画面下) */
+.autobar{position:fixed;left:50%;bottom:calc(14px + env(safe-area-inset-bottom));transform:translateX(-50%);z-index:60;max-width:calc(100% - 24px);
+  background:#22262f;color:#fff;border-radius:999px;padding:8px 16px;font:700 12.5px/1.4 -apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",sans-serif;box-shadow:0 4px 14px rgba(0,0,0,.25);text-align:center}
+.autobar.err{background:#b42335}
 /* 曲名検索 */
 .srch-field{display:flex;align-items:center;gap:8px;width:100%;margin-top:10px;border:1.5px solid var(--line);background:#fff;border-radius:12px;padding:10px 12px;font-size:14px;color:var(--sub);text-align:left;box-shadow:0 1px 2px rgba(0,0,0,.04)}
 .srch-field .ic{font-size:14px}
@@ -901,7 +906,42 @@ function render(state) {
   document.querySelector('[data-act="all"]').addEventListener("click", () => runUpdate(state, state.allLevels));
 }
 
+// 保存データが古いか (どれかの☆が未取得、または前回の取得から AUTO_REFRESH_HOURS 以上たっている)
+function isStale(store, levels) {
+  const limit = AUTO_REFRESH_HOURS * 3600 * 1000;
+  return levels.some((lv) => !store?.timestamps?.[lv] || Date.now() - store.timestamps[lv] > limit);
+}
+// 表を表示したまま、裏で最新のプレイデータを読み込む。進み具合は画面下の小さな表示で知らせる
+async function autoRefresh(state) {
+  if (state.busy) return;
+  state.busy = true;
+  const bar = document.createElement("div");
+  bar.className = "autobar";
+  document.documentElement.appendChild(bar); // 表を描き直しても消えないよう、bodyの外に置く
+  const set = (t) => { bar.textContent = t; };
+  set("最新のプレイデータを読み込み中…");
+  try {
+    state.store = await updatePlayData(state.allLevels, state.mock, (lv, page) => set(`最新のプレイデータを読み込み中… ☆${lv} ${page}ページ目`));
+    // 検索画面を開いていなければ、表を最新のデータで描き直す (スクロール位置はそのまま)
+    if (!document.querySelector(".srch")) {
+      const y = window.scrollY;
+      render(state);
+      window.scrollTo(0, y);
+    }
+    set("最新のプレイデータに更新しました");
+    setTimeout(() => bar.remove(), 2500);
+  } catch (e) {
+    console.error(e);
+    bar.classList.add("err");
+    set("自動更新できませんでした。画面下の「データを更新」を押してください");
+    setTimeout(() => bar.remove(), 7000);
+  } finally {
+    state.busy = false;
+  }
+}
+
 async function runUpdate(state, levels) {
+  if (state.busy) return; // 自動更新の途中は待つ
   const label = levels.map((l) => "☆" + l).join("・");
   showMessage(`${label} のプレイデータを取得中・・・\n公式サイトに負荷をかけないよう少しずつ取得しています`, 0);
   try {
@@ -946,7 +986,10 @@ export default async (options = {}) => {
     const allLevels = [...new Set(data.tables.map((t) => t.level))].sort((a, b) => a - b);
     const state = { data, allLevels, settings: loadSettings(), store: loadPlayData(), mock: options.mock || null };
     if (!state.store) await runUpdate(state, allLevels);
-    else render(state);
+    else {
+      render(state);
+      if (isStale(state.store, allLevels)) autoRefresh(state);
+    }
   } catch (e) {
     console.error(e);
     document.body.innerHTML = `<div style="padding:40px 20px;color:#dc2626">エラーが発生しました: ${esc(e && e.message ? e.message : e)}</div>`;
