@@ -28,6 +28,7 @@ const STORE_VER = 1;
 // 公式サイト負荷軽減: 少数ページずつまとめて取得し、間に待機を入れる (既存ツールと同じ配慮)
 const FETCH_BATCH_SIZE = 4;
 const FETCH_BATCH_INTERVAL_MS = 500;
+const AUTO_REFRESH_HOURS = 12; // 前回の取得からこの時間以上たっていたら、開いたときに自動で読み込み直す
 
 // 難易度カテゴリ (表示順 = 難しい→簡単)
 const CATEGORIES = ["詐称", "強", "中", "弱", "逆詐称", "個人差", "未評価"];
@@ -492,6 +493,10 @@ body.pt{background:var(--bg);background-image:none}
 .pt-top .medals img{width:19px;height:19px}
 .pt-top .hero .pt-bar{margin-top:5px;height:5px}
 .pt-wrap > .bn-group:first-of-type,.pt-wrap > .pt-group:first-of-type{margin-top:10px}
+/* 自動更新中の表示 (画面下) */
+.autobar{position:fixed;left:50%;bottom:calc(14px + env(safe-area-inset-bottom));transform:translateX(-50%);z-index:60;max-width:calc(100% - 24px);
+  background:#262b3a;color:#fff;border-radius:999px;padding:8px 16px;font:700 12.5px/1.4 -apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",sans-serif;box-shadow:0 4px 14px rgba(0,0,0,.25);text-align:center}
+.autobar.err{background:#b42335}
 /* 曲名検索 */
 .srch-field{display:flex;align-items:center;gap:8px;width:100%;margin-top:10px;border:1.5px solid var(--line);background:#fff;border-radius:12px;padding:10px 12px;font-family:inherit;font-size:14px;color:var(--sub);text-align:left;box-shadow:0 1px 2px rgba(0,0,0,.04)}
 .srch-field .ic{font-size:14px}
@@ -972,7 +977,42 @@ function render(state) {
   document.querySelector('[data-act="update-all"]').addEventListener("click", () => runUpdate(state, LEVELS));
 }
 
+// 保存データが古いか (どれかのLvが未取得、または前回の取得から AUTO_REFRESH_HOURS 以上たっている)
+function isStale(store) {
+  const limit = AUTO_REFRESH_HOURS * 3600 * 1000;
+  return LEVELS.some((lv) => !store?.timestamps?.[lv] || Date.now() - store.timestamps[lv] > limit);
+}
+// 表を表示したまま、裏で最新のプレイデータを読み込む。進み具合は画面下の小さな表示で知らせる
+async function autoRefresh(state) {
+  if (state.busy) return;
+  state.busy = true;
+  const bar = document.createElement("div");
+  bar.className = "autobar";
+  document.documentElement.appendChild(bar); // 表を描き直しても消えないよう、bodyの外に置く
+  const set = (t) => { bar.textContent = t; };
+  set("最新のプレイデータを読み込み中…");
+  try {
+    state.store = await updatePlayData(LEVELS, state.mock, (lv, cur, size) => set(`最新のプレイデータを読み込み中… Lv${lv} ${cur}/${size}`));
+    // 検索画面を開いていなければ、表を最新のデータで描き直す (スクロール位置はそのまま)
+    if (!document.querySelector(".srch")) {
+      const y = window.scrollY;
+      render(state);
+      window.scrollTo(0, y);
+    }
+    set("最新のプレイデータに更新しました");
+    setTimeout(() => bar.remove(), 2500);
+  } catch (e) {
+    console.error(e);
+    bar.classList.add("err");
+    set("自動更新できませんでした。画面下の「データを更新」を押してください");
+    setTimeout(() => bar.remove(), 7000);
+  } finally {
+    state.busy = false;
+  }
+}
+
 async function runUpdate(state, levels) {
+  if (state.busy) return; // 自動更新の途中は待つ
   const label = levels.length === 1 ? `Lv${levels[0]}` : `Lv${levels[0]}～${levels[levels.length - 1]}`;
   showMessage(`${label} のプレイデータを取得中・・・\n公式サイトに負荷をかけないよう少しずつ取得しています`, 0);
   try {
@@ -1006,6 +1046,7 @@ export default async (options = {}) => {
       await runUpdate(state, LEVELS);
     } else {
       render(state);
+      if (isStale(state.store)) autoRefresh(state);
     }
   } catch (e) {
     console.error(e);
